@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
 // tracks what was extracted from a payload image into its staging directory; InstanceIDs is a reference-counted set: every instance that has referenced (extracted or injected from) this staging directory holds a slot
 type ExtractionRecord struct {
-	ImageID      string   `json:"image_id"`
+	ImageID string `json:"image_id"`
+	// stored on disk relative to the lib directory holding registry.json, so processes that see the lib directory at different mount points (host vs. container) resolve the same staging directory; the Registry methods always return it as an absolute path under the lib directory this process loaded
 	StagingDir   string   `json:"staging_dir"`
 	PayloadID    string   `json:"payload_id"`
 	InstanceIDs  []string `json:"instance_ids"`
@@ -45,6 +47,7 @@ type registryData struct {
 type Registry struct {
 	data registryData
 	path string
+	dir  string // lib directory containing registry.json, as seen by this process
 	mu   sync.Mutex
 }
 
@@ -53,6 +56,7 @@ func Load(libPath string) (*Registry, error) {
 	path := filepath.Join(libPath, "registry.json")
 	r := &Registry{
 		path: path,
+		dir:  libPath,
 		data: registryData{
 			Extractions: make(map[string]ExtractionRecord),
 			Injections:  make(map[string]InjectionRecord),
@@ -100,7 +104,7 @@ func (r *Registry) RecordExtraction(imageID, stagingDir, payloadID, instanceID, 
 	}
 	r.data.Extractions[imageID] = ExtractionRecord{
 		ImageID:      imageID,
-		StagingDir:   stagingDir,
+		StagingDir:   r.toStored(stagingDir),
 		PayloadID:    payloadID,
 		InstanceIDs:  []string{instanceID},
 		BtcppVersion: btcppVersion,
@@ -115,6 +119,7 @@ func (r *Registry) AllExtractions() map[string]ExtractionRecord {
 	defer r.mu.Unlock()
 	result := make(map[string]ExtractionRecord, len(r.data.Extractions))
 	for imageID, rec := range r.data.Extractions {
+		rec.StagingDir = r.resolve(rec.StagingDir)
 		result[imageID] = rec
 	}
 	return result
@@ -134,7 +139,7 @@ func (r *Registry) RemoveExtraction(imageID, instanceID string) (string, error) 
 	}
 	if len(newIDs) == 0 {
 		delete(r.data.Extractions, imageID)
-		return rec.StagingDir, r.save()
+		return r.resolve(rec.StagingDir), r.save()
 	}
 	rec.InstanceIDs = newIDs
 	r.data.Extractions[imageID] = rec
@@ -154,7 +159,7 @@ func (r *Registry) RemoveExtractionsForInstance(instanceID string) ([]string, er
 		}
 		changed = true
 		if len(newIDs) == 0 {
-			dirsToDelete = append(dirsToDelete, rec.StagingDir)
+			dirsToDelete = append(dirsToDelete, r.resolve(rec.StagingDir))
 			delete(r.data.Extractions, imageID)
 		} else {
 			rec.InstanceIDs = newIDs
@@ -243,6 +248,41 @@ func (r *Registry) save() error {
 		return fmt.Errorf("writing registry temp: %w", err)
 	}
 	return os.Rename(tmp, r.path)
+}
+
+// converts a staging directory path to the form persisted in registry.json: relative to the lib directory when it lies beneath it, unchanged otherwise
+func (r *Registry) toStored(stagingDir string) string {
+	if !filepath.IsAbs(stagingDir) {
+		return filepath.Clean(stagingDir)
+	}
+	absDir, err := filepath.Abs(r.dir)
+	if err != nil {
+		return stagingDir
+	}
+	rel, err := filepath.Rel(absDir, stagingDir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return stagingDir
+	}
+	return rel
+}
+
+// converts a persisted staging directory path to an absolute path valid for this process; relative paths are joined onto the lib directory, and absolute paths written by older versions (possibly from another mount namespace) are rebased onto this lib directory's staging/ when the original path does not exist here
+func (r *Registry) resolve(stored string) string {
+	absDir, err := filepath.Abs(r.dir)
+	if err != nil {
+		absDir = r.dir
+	}
+	if !filepath.IsAbs(stored) {
+		return filepath.Join(absDir, stored)
+	}
+	if _, err := os.Stat(stored); err == nil {
+		return stored
+	}
+	rebased := filepath.Join(absDir, "staging", filepath.Base(stored))
+	if _, err := os.Stat(rebased); err == nil {
+		return rebased
+	}
+	return stored
 }
 
 func containsStr(slice []string, s string) bool {

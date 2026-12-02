@@ -531,6 +531,13 @@ func createAndStartExecutors(instanceName, composePath string, executorServices 
 				)))
 				continue
 			}
+			if _, err := os.Stat(rec.StagingDir); err != nil {
+				fmt.Println(logging.Warning(fmt.Sprintf(
+					"Cannot inject libraries from %s into executor %s: staging directory %s is not accessible: %v",
+					rec.PayloadID, svc, rec.StagingDir, err,
+				)))
+				continue
+			}
 			compatibleDirs[imageID] = rec.StagingDir
 		}
 
